@@ -1,5 +1,8 @@
 package com.miniredis.cache;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Custom DoublyLinkedList using sentinel head and tail nodes.
  * Head's next points to the Most Recently Used (MRU) node, and
@@ -65,5 +68,19 @@ public class DoublyLinkedList {
 
     public boolean isEmpty() {
         return head.next == tail;
+    }
+
+    /**
+     * Returns all nodes ordered from Most Recently Used (head.next) to
+     * Least Recently Used (tail.prev). Caller must hold the appropriate cache lock.
+     */
+    public List<Node> toListMruToLru() {
+        List<Node> result = new ArrayList<>();
+        Node curr = head.next;
+        while (curr != tail) {
+            result.add(curr);
+            curr = curr.next;
+        }
+        return result;
     }
 }

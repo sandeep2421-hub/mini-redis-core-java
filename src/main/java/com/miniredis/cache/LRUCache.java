@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -24,6 +25,22 @@ public class LRUCache {
     private final ReentrantReadWriteLock rwLock;
     private final Lock readLock;
     private final Lock writeLock;
+    private final AtomicLong hits = new AtomicLong(0);
+    private final AtomicLong misses = new AtomicLong(0);
+    private final AtomicLong evictions = new AtomicLong(0);
+    private final AtomicLong expiredPurged = new AtomicLong(0);
+
+    public record EntrySnapshot(String key, String value, Long ttlSecondsRemaining) {}
+
+    public record CacheSnapshot(
+            int capacity,
+            int size,
+            long hits,
+            long misses,
+            long evictions,
+            long expiredPurged,
+            List<EntrySnapshot> entries
+    ) {}
 
     public LRUCache(int capacity) {
         if (capacity <= 0) {
@@ -49,6 +66,7 @@ public class LRUCache {
      */
     public String get(String key) {
         if (key == null) {
+            misses.incrementAndGet();
             return null;
         }
 
@@ -57,6 +75,7 @@ public class LRUCache {
         try {
             Node node = cache.get(key);
             if (node == null) {
+                misses.incrementAndGet();
                 return null;
             }
             Long expiresAt = expirations.get(key);
@@ -67,6 +86,7 @@ public class LRUCache {
                 // 4-pointer list update so concurrent GET hits cannot corrupt prev/next links.
                 synchronized (usageOrder) {
                     moveToFront(node);
+                    hits.incrementAndGet();
                     return node.value;
                 }
             }
@@ -79,21 +99,26 @@ public class LRUCache {
             try {
                 Node node = cache.get(key);
                 if (node == null) {
+                    misses.incrementAndGet();
                     return null;
                 }
                 Long expiresAt = expirations.get(key);
                 if (expiresAt != null && isExpired(expiresAt)) {
                     removeEntry(key, node);
+                    expiredPurged.incrementAndGet();
+                    misses.incrementAndGet();
                     return null;
                 }
                 // Another writer refreshed the key between readLock.unlock() and writeLock.lock()
                 moveToFront(node);
+                hits.incrementAndGet();
                 return node.value;
             } finally {
                 writeLock.unlock();
             }
         }
 
+        misses.incrementAndGet();
         return null;
     }
 
@@ -239,6 +264,9 @@ public class LRUCache {
                     purged++;
                 }
             }
+            if (purged > 0) {
+                expiredPurged.addAndGet(purged);
+            }
         } finally {
             writeLock.unlock();
         }
@@ -258,6 +286,45 @@ public class LRUCache {
         return capacity;
     }
 
+    /**
+     * Returns a thread-safe snapshot of cache metrics and entries ordered MRU -> LRU
+     * for monitoring and the HTTP dashboard.
+     */
+    public CacheSnapshot getSnapshot() {
+        readLock.lock();
+        try {
+            List<Node> nodes;
+            synchronized (usageOrder) {
+                nodes = usageOrder.toListMruToLru();
+            }
+            long now = System.nanoTime();
+            List<EntrySnapshot> entries = new ArrayList<>(nodes.size());
+            for (Node node : nodes) {
+                Long expiresAt = expirations.get(node.key);
+                Long remainingSeconds = null;
+                if (expiresAt != null) {
+                    long remainingNanos = expiresAt - now;
+                    if (remainingNanos <= 0) {
+                        continue;
+                    }
+                    remainingSeconds = (remainingNanos + 999_999_999L) / 1_000_000_000L;
+                }
+                entries.add(new EntrySnapshot(node.key, node.value, remainingSeconds));
+            }
+            return new CacheSnapshot(
+                    capacity,
+                    entries.size(),
+                    hits.get(),
+                    misses.get(),
+                    evictions.get(),
+                    expiredPurged.get(),
+                    entries
+            );
+        } finally {
+            readLock.unlock();
+        }
+    }
+
     private void putInternal(String key, String value) {
         Node existing = cache.get(key);
         if (existing != null) {
@@ -271,6 +338,7 @@ public class LRUCache {
             if (evicted != null) {
                 cache.remove(evicted.key);
                 expirations.remove(evicted.key);
+                evictions.incrementAndGet();
             }
         }
 

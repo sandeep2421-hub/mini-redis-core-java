@@ -1,6 +1,7 @@
 package com.miniredis.server;
 
 import com.miniredis.cache.LRUCache;
+import com.miniredis.web.WebDashboardServer;
 
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -22,29 +23,40 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class RedisServer {
 
     public static final int DEFAULT_PORT = 6379;
+    public static final int DEFAULT_HTTP_PORT = 8080;
     public static final int DEFAULT_CACHE_CAPACITY = 100;
     private static final int DEFAULT_THREAD_POOL_SIZE = 16;
     private static final long TTL_SWEEP_INTERVAL_SECONDS = 2;
 
     private final int port;
+    private final int httpPort;
     private final ExecutorService clientPool;
     private final ScheduledExecutorService ttlSweeper;
     private final LRUCache cache;
+    private final WebDashboardServer webDashboard;
     private volatile boolean running;
     private ServerSocket serverSocket;
 
     public RedisServer() {
-        this(DEFAULT_PORT, DEFAULT_THREAD_POOL_SIZE, DEFAULT_CACHE_CAPACITY);
+        this(DEFAULT_PORT, DEFAULT_THREAD_POOL_SIZE, DEFAULT_CACHE_CAPACITY, DEFAULT_HTTP_PORT);
     }
 
     public RedisServer(int port, int threadPoolSize, int cacheCapacity) {
+        this(port, threadPoolSize, cacheCapacity, DEFAULT_HTTP_PORT);
+    }
+
+    public RedisServer(int port, int threadPoolSize, int cacheCapacity, int httpPort) {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Port must be between 1 and 65535");
+        }
+        if (httpPort < 0 || httpPort > 65535) {
+            throw new IllegalArgumentException("HTTP port must be between 0 and 65535");
         }
         if (threadPoolSize < 1) {
             throw new IllegalArgumentException("Thread pool size must be at least 1");
         }
         this.port = port;
+        this.httpPort = httpPort;
         this.clientPool = Executors.newFixedThreadPool(threadPoolSize, new WorkerThreadFactory());
         this.ttlSweeper = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "mini-redis-ttl-sweeper");
@@ -52,15 +64,21 @@ public class RedisServer {
             return thread;
         });
         this.cache = new LRUCache(cacheCapacity);
+        this.webDashboard = httpPort > 0 ? new WebDashboardServer(httpPort, port, cache) : null;
     }
 
     /**
      * Binds the ServerSocket to the configured port, schedules the TTL sweeper,
-     * and enters the blocking accept loop.
+     * starts the optional HTTP Web Dashboard, and enters the blocking accept loop.
      */
     public void start() throws IOException {
         serverSocket = new ServerSocket(port);
         running = true;
+
+        if (webDashboard != null) {
+            webDashboard.start();
+            System.out.printf("[Mini-Redis] Web Dashboard available at http://localhost:%d%n", httpPort);
+        }
 
         ttlSweeper.scheduleAtFixedRate(
                 this::runTtlSweep,
@@ -110,6 +128,9 @@ public class RedisServer {
             }
         }
 
+        if (webDashboard != null) {
+            webDashboard.stop();
+        }
         shutdownExecutor(ttlSweeper);
         shutdownExecutor(clientPool);
         System.out.println("[Mini-Redis] Server stopped.");
@@ -144,14 +165,18 @@ public class RedisServer {
     public static void main(String[] args) {
         int port = DEFAULT_PORT;
         int capacity = DEFAULT_CACHE_CAPACITY;
+        int httpPort = DEFAULT_HTTP_PORT;
         if (args.length > 0) {
             port = Integer.parseInt(args[0]);
         }
         if (args.length > 1) {
             capacity = Integer.parseInt(args[1]);
         }
+        if (args.length > 2) {
+            httpPort = Integer.parseInt(args[2]);
+        }
 
-        RedisServer server = new RedisServer(port, DEFAULT_THREAD_POOL_SIZE, capacity);
+        RedisServer server = new RedisServer(port, DEFAULT_THREAD_POOL_SIZE, capacity, httpPort);
         Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "mini-redis-shutdown"));
 
         try {

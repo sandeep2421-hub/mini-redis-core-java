@@ -10,6 +10,7 @@ A multi-threaded, in-memory key-value store built from scratch in **pure Core Ja
 .
 ├── pom.xml
 ├── README.md
+├── run.bat
 └── src
     └── main
         └── java
@@ -21,9 +22,12 @@ A multi-threaded, in-memory key-value store built from scratch in **pure Core Ja
                     │   └── Node.java
                     ├── client
                     │   └── RedisClient.java
-                    └── server
-                        ├── ClientHandler.java
-                        └── RedisServer.java
+                    ├── server
+                    │   ├── ClientHandler.java
+                    │   ├── CommandProcessor.java
+                    │   └── RedisServer.java
+                    └── web
+                        └── WebDashboardServer.java
 ```
 
 ---
@@ -44,7 +48,8 @@ A multi-threaded, in-memory key-value store built from scratch in **pure Core Ja
 
 #### 1. `RedisServer` (`src/main/java/com/miniredis/server/RedisServer.java`)
 - **Defaults:**
-  - `DEFAULT_PORT = 6379`
+  - `DEFAULT_PORT = 6379` (TCP)
+  - `DEFAULT_HTTP_PORT = 8080` (Web Dashboard)
   - `DEFAULT_CACHE_CAPACITY = 100`
   - `DEFAULT_THREAD_POOL_SIZE = 16`
 - **Constructors & Validation:**
@@ -136,27 +141,36 @@ A multi-threaded, in-memory key-value store built from scratch in **pure Core Ja
 
 ## How to Build and Run
 
-### 1. Compile with Maven
+### Quick Start (1 Command on Windows)
+Compiles the project, starts the TCP server (`6379`) + Web Dashboard (`8080`), and opens `http://localhost:8080` in your browser:
+```powershell
+.\run.bat
+```
+*(Optional: run `.\run.bat client` in a second terminal to open the interactive CLI client, or pass custom arguments `.\run.bat [tcpPort] [capacity] [httpPort]`.)*
+
+### Manual Maven / Java Commands
+
+#### 1. Compile with Maven
 ```bash
 mvn compile
 ```
 
-### 2. Start the Server
-Default (`port = 6379`, `capacity = 100`):
+#### 2. Start the Server
+Default (`tcpPort = 6379`, `capacity = 100`, `httpPort = 8080`):
 ```bash
 java -cp target/classes com.miniredis.server.RedisServer
 ```
 
-Custom port and capacity (e.g., port `6379`, capacity `3` for testing LRU eviction):
+Custom port and capacity (e.g., TCP port `6379`, capacity `3`, HTTP port `8080` for testing LRU eviction):
 ```bash
-java -cp target/classes com.miniredis.server.RedisServer 6379 3
+java -cp target/classes com.miniredis.server.RedisServer 6379 3 8080
 ```
 
-### 3. Start One or More Clients
+#### 3. Start One or More CLI Clients (Optional)
 ```bash
 java -cp target/classes com.miniredis.client.RedisClient
 ```
-*(Or specify host/port: `java -cp target/classes com.miniredis.client.RedisClient localhost 6379`)*
+*(Or open **`http://localhost:8080`** in any browser to use the interactive Web Dashboard.)*
 
 ### 4. Example Session
 ```text
@@ -192,3 +206,12 @@ mini-redis> QUIT
 - **Active Background Sweeper (`RedisServer.ttlSweeper`):**
   - `ScheduledExecutorService` (`Executors.newSingleThreadScheduledExecutor` on thread `mini-redis-ttl-sweeper`) runs `purgeExpiredKeys()` every `2` seconds via `scheduleAtFixedRate`.
   - `purgeExpiredKeys()` scans `expirations` under `readLock` first so readers are never blocked when nothing is expired, then acquires `writeLock` only when expired keys need removal, wrapped in `try/catch` so unexpected exceptions cannot halt scheduled runs.
+
+---
+
+### Core Java Web Dashboard (`http://localhost:8080`)
+
+- **`WebDashboardServer` (`src/main/java/com/miniredis/web/WebDashboardServer.java`):**
+  - Uses the JDK's built-in `com.sun.net.httpserver.HttpServer` (zero external dependencies) to serve an interactive console and live LRU/TTL inspector at `http://localhost:8080`.
+  - Shares `CommandProcessor` with `ClientHandler` so commands run via the browser (`POST /api/command`) and TCP clients (`localhost:6379`) mutate the exact same `LRUCache`.
+  - Polls `GET /api/state` every second to show live hits, misses, LRU evictions, TTL purges, and entries ordered from `MRU` -> `LRU`.
