@@ -51,6 +51,11 @@ public class WebDashboardServer {
         }
     }
 
+    /** Returns the listening port, including the OS-assigned port for port 0. */
+    public int getPort() {
+        return httpServer == null ? httpPort : httpServer.getAddress().getPort();
+    }
+
     private void handleDashboard(HttpExchange exchange) throws IOException {
         if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
             sendText(exchange, 405, "text/plain; charset=utf-8", "Method Not Allowed");

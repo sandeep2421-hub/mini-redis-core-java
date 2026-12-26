@@ -4,6 +4,8 @@ import com.miniredis.cache.LRUCache;
 import com.miniredis.server.RedisServer;
 
 import java.io.BufferedReader;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.Socket;
@@ -34,9 +36,13 @@ public final class BenchmarkRunner {
             directOps++;
         }
         long directElapsed = System.nanoTime() - directStart;
-        printResult("direct_reads", directOps, directElapsed, 0);
+        Measurement direct = new Measurement(directOps, directElapsed, 0);
 
         RedisServer server = new RedisServer(0, CLIENTS, 2_048, 0);
+        PrintStream originalOut = System.out;
+        Measurement tcpReads;
+        Measurement tcpMixed;
+        System.setOut(new PrintStream(OutputStream.nullOutputStream()));
         Thread serverThread = new Thread(() -> {
             try { server.start(); }
             catch (Exception e) { if (!Thread.currentThread().isInterrupted()) e.printStackTrace(System.err); }
@@ -45,15 +51,19 @@ public final class BenchmarkRunner {
         serverThread.start();
         try {
             waitUntilBound(server);
-            runTcpMeasurement(server.getPort(), false);
-            runTcpMeasurement(server.getPort(), true);
+            tcpReads = runTcpMeasurement(server.getPort(), false);
+            tcpMixed = runTcpMeasurement(server.getPort(), true);
         } finally {
             server.stop();
             serverThread.join(2_000);
+            System.setOut(originalOut);
         }
+        printResult("direct_reads", direct.operations(), direct.elapsedNanos(), direct.errors());
+        printResult("tcp_reads_16_clients", tcpReads.operations(), tcpReads.elapsedNanos(), tcpReads.errors());
+        printResult("tcp_mixed_set_get_16_clients", tcpMixed.operations(), tcpMixed.elapsedNanos(), tcpMixed.errors());
     }
 
-    private static void runTcpMeasurement(int port, boolean mixed) throws Exception {
+    private static Measurement runTcpMeasurement(int port, boolean mixed) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(CLIENTS);
         CountDownLatch ready = new CountDownLatch(CLIENTS);
         CountDownLatch start = new CountDownLatch(1);
@@ -99,8 +109,7 @@ public final class BenchmarkRunner {
         for (var task : tasks) task.get(15, TimeUnit.SECONDS);
         long elapsed = System.nanoTime() - started;
         pool.shutdownNow();
-        String label = mixed ? "tcp_mixed_set_get" : "tcp_reads";
-        printResult(label, operations.get(), elapsed, errors.get());
+        return new Measurement(operations.get(), elapsed, errors.get());
     }
 
     private static String request(PrintWriter out, BufferedReader in, String command) throws Exception {
@@ -124,4 +133,6 @@ public final class BenchmarkRunner {
         System.out.printf("%s.ops_per_sec=%.2f%n", name, perSecond);
         System.out.printf("%s.errors=%d%n", name, errors);
     }
+
+    private record Measurement(long operations, long elapsedNanos, long errors) {}
 }
