@@ -2,11 +2,11 @@
 
 Mini-Redis is a Java 17 in-memory key-value store that serves Redis-style commands over TCP with bounded LRU storage and TTL expiration. The TCP server dispatches connections to an `ExecutorService` pool. The cache uses a `HashMap` and custom sentinel-based doubly linked list, protected by a `ReentrantReadWriteLock`. A JDK `HttpServer` dashboard shares the command processor and cache with TCP clients.
 
-## Problem Statement
+## 1. Problem Statement
 
 Provide a small in-memory key-value server that supports Redis-style commands over TCP, bounds storage with LRU eviction, expires keys by TTL, and exposes the shared cache state through a web dashboard.
 
-## Architecture
+## 2. Architecture
 
 ```text
 TCP clients -> ServerSocket -> fixed ExecutorService pool -> ClientHandler -> CommandProcessor -> LRUCache
@@ -14,11 +14,11 @@ HTTP dashboard -> JDK HttpServer ---------------------------> CommandProcessor -
 TTL sweeper ---------------------------------------------------------------> shared LRUCache
 ```
 
-The cache combines a `HashMap` for key lookup with a sentinel-based doubly linked list for recency order. The list head is MRU and its tail is LRU. The TCP server and dashboard operate on the same command processor and cache.
+The TCP server uses a fixed 16-thread `ExecutorService` pool by default. The cache combines a `HashMap` for average O(1) key lookup with a custom sentinel-based doubly linked list for O(1) recency updates and eviction. The list head is MRU and its tail is LRU. `ReentrantReadWriteLock` protects the cache. The server runs a TTL sweeper, and the web dashboard shares the command processor and cache with TCP clients.
 
 ---
 
-## Project Structure
+### Repository Structure
 
 ```text
 .
@@ -40,25 +40,32 @@ The cache combines a `HashMap` for key lookup with a sentinel-based doubly linke
                     │   ├── ClientHandler.java
                     │   ├── CommandProcessor.java
                     │   └── RedisServer.java
-                    └── web
-                        └── WebDashboardServer.java
+                    ├── web
+                    │   └── WebDashboardServer.java
+                    └── benchmark
+                        └── BenchmarkRunner.java
+        └── test
+            └── java/com/miniredis
+                ├── ConcurrencyTtlTest.java
+                ├── LRUCacheTest.java
+                └── SocketServerTest.java
 ```
 
 ---
 
-## Build Configuration (`pom.xml`)
+### Build Configuration (`pom.xml`)
 
 - **Group / Artifact:** `com.miniredis:mini-redis:1.0.0-SNAPSHOT` (`jar` packaging)
 - **Java Version:** Java 17 (`maven.compiler.source` and `maven.compiler.target` set to `17`)
 - **Encoding:** `UTF-8`
-- **Plugins:** `maven-compiler-plugin` (`3.13.0`)
+- **Plugins:** `maven-compiler-plugin` (`3.13.0`), `maven-surefire-plugin` (`3.5.2`)
 - **Runtime dependencies:** None; JUnit Jupiter `5.11.4` is a test-scope dependency.
 
 ---
 
-## What Has Been Built (Phases 1–4)
+### Implementation Details
 
-### Phase 1: TCP Server & Client Foundation
+#### Phase 1: TCP Server & Client Foundation
 
 #### 1. `RedisServer` (`src/main/java/com/miniredis/server/RedisServer.java`)
 - **Defaults:**
@@ -89,7 +96,7 @@ The cache combines a `HashMap` for key lookup with a sentinel-based doubly linke
 
 ---
 
-### Phase 2: Custom `O(1)` LRU Cache Engine
+#### Phase 2: Custom `O(1)` LRU Cache Engine
 
 #### 1. `Node` (`src/main/java/com/miniredis/cache/Node.java`)
 - Doubly-linked node storing:
@@ -122,7 +129,7 @@ The cache combines a `HashMap` for key lookup with a sentinel-based doubly linke
 
 ---
 
-### Phase 3: Quote-Aware Command Parser & Concurrency Safety
+## 3. Key API, Commands & Dashboard
 
 #### 1. Thread Safety in `LRUCache` (`ReentrantReadWriteLock`)
 - Uses `ReentrantReadWriteLock` (`readLock` and `writeLock`):
@@ -153,7 +160,49 @@ The cache combines a `HashMap` for key lookup with a sentinel-based doubly linke
 
 ---
 
-## How to Build and Run
+### Phase 4: Hybrid TTL Expiration & Background Sweeper
+
+- **Monotonic Expiration Tracking (`LRUCache.expirations`):**
+  - Tracks per-key deadlines using `System.nanoTime() + TimeUnit.SECONDS.toNanos(ttlSeconds)` so expiration is immune to OS wall-clock jumps.
+  - `put(key, value)` clears any existing TTL (matching Redis `SET`), while `del(key)` and LRU tail eviction clean up `expirations` in sync.
+- **Lazy Expiration on `GET`:**
+  - `get(key)` checks expiration under `readLock`. If expired, it releases `readLock` (preventing illegal lock-upgrade deadlocks), acquires `writeLock`, and double-checks expiration before deleting the node—eliminating TOCTOU races if another thread refreshed the key in between.
+- **Active Background Sweeper (`RedisServer.ttlSweeper`):**
+  - `ScheduledExecutorService` (`Executors.newSingleThreadScheduledExecutor` on thread `mini-redis-ttl-sweeper`) runs `purgeExpiredKeys()` every `2` seconds via `scheduleAtFixedRate`.
+  - `purgeExpiredKeys()` scans `expirations` under `readLock` first so readers are never blocked when nothing is expired, then acquires `writeLock` only when expired keys need removal, wrapped in `try/catch` so unexpected exceptions cannot halt scheduled runs.
+
+---
+
+### Core Java Web Dashboard (`http://localhost:8080`)
+
+- **`WebDashboardServer` (`src/main/java/com/miniredis/web/WebDashboardServer.java`):**
+  - Uses the JDK's built-in `com.sun.net.httpserver.HttpServer` (zero external dependencies) to serve an interactive console and live LRU/TTL inspector at `http://localhost:8080`.
+  - Shares `CommandProcessor` with `ClientHandler` so commands run via the browser (`POST /api/command`) and TCP clients (`localhost:6379`) mutate the exact same `LRUCache`.
+  - Polls `GET /api/state` every second to show live hits, misses, LRU evictions, TTL purges, and entries ordered from `MRU` -> `LRU`.
+
+## 4. Guarantees & Engineering Decisions
+
+- The `HashMap` provides average O(1) key lookup; direct node references in the doubly linked list provide O(1) recency promotion and LRU eviction.
+- `ReentrantReadWriteLock` protects cache state. Concurrent `GET` lookups share the read lock; list promotion is synchronized because it changes linked-list pointers.
+- TTL deadlines use `System.nanoTime()`. Reads lazily expire keys, and a scheduled sweeper purges expired keys every 2 seconds.
+- `SET` clears an existing TTL. `SETEX` sets a TTL, and `EXPIRE` applies one to an existing, non-expired key.
+- Invalid command input returns `-ERR` responses to the client. Server shutdown closes the listening socket and waits up to 5 seconds for each executor before forcing shutdown.
+
+## 5. Verified Tests & Measured Results
+
+- `src/test` contains **6 `@Test` methods**: 3 cache tests, 2 concurrency/TTL tests, and 1 TCP command test.
+- Maven test result: **Tests run: 6, Failures: 0, Errors: 0, Skipped: 0**.
+- Exact benchmark output:
+
+  ```text
+  direct_reads.operations=13578494, elapsed_ms=1000, ops_per_sec=13577573.44, errors=0
+  tcp_reads.operations=119407, elapsed_ms=2022, ops_per_sec=59036.95, errors=0 (16 concurrent clients)
+  tcp_mixed_set_get.operations=93844, elapsed_ms=1316, ops_per_sec=71262.02, errors=0 (16 concurrent clients)
+  ```
+
+- `BenchmarkRunner` measures direct cache reads, TCP reads, and mixed TCP `SET`/`GET` operations. TCP measurements use 16 clients.
+
+## 6. How to Run + Tech Stack
 
 ### Quick Start (1 Command on Windows)
 Compiles the project, starts the TCP server (`6379`) + Web Dashboard (`8080`), and opens `http://localhost:8080` in your browser:
@@ -224,49 +273,7 @@ mini-redis> QUIT
 
 ---
 
-### Phase 4: Hybrid TTL Expiration & Background Sweeper
-
-- **Monotonic Expiration Tracking (`LRUCache.expirations`):**
-  - Tracks per-key deadlines using `System.nanoTime() + TimeUnit.SECONDS.toNanos(ttlSeconds)` so expiration is immune to OS wall-clock jumps.
-  - `put(key, value)` clears any existing TTL (matching Redis `SET`), while `del(key)` and LRU tail eviction clean up `expirations` in sync.
-- **Lazy Expiration on `GET`:**
-  - `get(key)` checks expiration under `readLock`. If expired, it releases `readLock` (preventing illegal lock-upgrade deadlocks), acquires `writeLock`, and double-checks expiration before deleting the node—eliminating TOCTOU races if another thread refreshed the key in between.
-- **Active Background Sweeper (`RedisServer.ttlSweeper`):**
-  - `ScheduledExecutorService` (`Executors.newSingleThreadScheduledExecutor` on thread `mini-redis-ttl-sweeper`) runs `purgeExpiredKeys()` every `2` seconds via `scheduleAtFixedRate`.
-  - `purgeExpiredKeys()` scans `expirations` under `readLock` first so readers are never blocked when nothing is expired, then acquires `writeLock` only when expired keys need removal, wrapped in `try/catch` so unexpected exceptions cannot halt scheduled runs.
-
----
-
-### Core Java Web Dashboard (`http://localhost:8080`)
-
-- **`WebDashboardServer` (`src/main/java/com/miniredis/web/WebDashboardServer.java`):**
-  - Uses the JDK's built-in `com.sun.net.httpserver.HttpServer` (zero external dependencies) to serve an interactive console and live LRU/TTL inspector at `http://localhost:8080`.
-  - Shares `CommandProcessor` with `ClientHandler` so commands run via the browser (`POST /api/command`) and TCP clients (`localhost:6379`) mutate the exact same `LRUCache`.
-  - Polls `GET /api/state` every second to show live hits, misses, LRU evictions, TTL purges, and entries ordered from `MRU` -> `LRU`.
-
-## Guarantees & Engineering Decisions
-
-- The `HashMap` provides average O(1) key lookup; direct node references in the doubly linked list provide O(1) recency promotion and LRU eviction.
-- `ReentrantReadWriteLock` protects cache state. Concurrent `GET` lookups share the read lock; list promotion is synchronized because it changes linked-list pointers.
-- TTL deadlines use `System.nanoTime()`. Reads lazily expire keys, and a scheduled sweeper purges expired keys every 2 seconds.
-- `SET` clears an existing TTL. `SETEX` sets a TTL, and `EXPIRE` applies one to an existing, non-expired key.
-- Invalid command input returns `-ERR` responses to the client. Server shutdown closes the listening socket and waits up to 5 seconds for each executor before forcing shutdown.
-
-## Verified Tests & Measured Results
-
-- `src/test` contains **6 `@Test` methods**: 3 cache tests, 2 concurrency/TTL tests, and 1 TCP command test.
-- Maven test result: **Tests run: 6, Failures: 0, Errors: 0, Skipped: 0**.
-- Benchmark output:
-
-  ```text
-  direct_reads.ops_per_sec=13577573.44 (errors=0)
-  tcp_reads.ops_per_sec=59036.95 (errors=0, 16 threads)
-  tcp_mixed_set_get.ops_per_sec=71262.02 (errors=0, 16 threads)
-  ```
-
-- `BenchmarkRunner` measures direct cache reads, TCP reads, and mixed TCP `SET`/`GET` operations. TCP measurements use 16 clients.
-
-## Tech Stack
+### Tech Stack
 
 - Java 17 and the JDK standard library
 - Maven, `maven-compiler-plugin` 3.13.0, and `maven-surefire-plugin` 3.5.2
