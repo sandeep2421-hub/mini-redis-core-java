@@ -35,7 +35,7 @@ public class RedisServer {
     private final LRUCache cache;
     private final WebDashboardServer webDashboard;
     private volatile boolean running;
-    private ServerSocket serverSocket;
+    private volatile ServerSocket serverSocket;
 
     public RedisServer() {
         this(DEFAULT_PORT, DEFAULT_THREAD_POOL_SIZE, DEFAULT_CACHE_CAPACITY, DEFAULT_HTTP_PORT);
@@ -46,8 +46,8 @@ public class RedisServer {
     }
 
     public RedisServer(int port, int threadPoolSize, int cacheCapacity, int httpPort) {
-        if (port < 1 || port > 65535) {
-            throw new IllegalArgumentException("Port must be between 1 and 65535");
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("Port must be between 0 and 65535");
         }
         if (httpPort < 0 || httpPort > 65535) {
             throw new IllegalArgumentException("HTTP port must be between 0 and 65535");
@@ -89,7 +89,7 @@ public class RedisServer {
 
         System.out.printf(
                 "[Mini-Redis] Server started on TCP port %d (worker threads: %d, cache capacity: %d, TTL sweep: %ds)%n",
-                port, DEFAULT_THREAD_POOL_SIZE, cache.getCapacity(), TTL_SWEEP_INTERVAL_SECONDS);
+                getPort(), DEFAULT_THREAD_POOL_SIZE, cache.getCapacity(), TTL_SWEEP_INTERVAL_SECONDS);
 
         while (running) {
             try {
@@ -134,6 +134,11 @@ public class RedisServer {
         shutdownExecutor(ttlSweeper);
         shutdownExecutor(clientPool);
         System.out.println("[Mini-Redis] Server stopped.");
+    }
+
+    /** Returns the bound TCP port, including the OS-assigned port when configured with 0. */
+    public int getPort() {
+        return serverSocket == null ? port : serverSocket.getLocalPort();
     }
 
     private void runTtlSweep() {
